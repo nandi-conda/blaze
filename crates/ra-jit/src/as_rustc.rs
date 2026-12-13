@@ -1,21 +1,19 @@
-//! ra-jit as the `RUSTC` a build script runs (docs/no-rustc.md, step I): what a script asks
-//! of rustc is answered here and no rustc runs. A question (`-vV`, `--print ...`) is answered
-//! from what ra-jit knows of the toolchain ([`crate::answers`]), and a probe, a crate on
-//! standard input or in a file that the script has "rustc" check (`autocfg`, `anyhow`,
-//! `thiserror`, `rustix`), is given ra-jit's verdict on it, the one `cargo blaze check` gives
-//! ([`crate::check::once`]): it compiles, and the files asked for are written, or it does
-//! not, and the errors are said and the run fails, as rustc's would. What can't be answered
-//! that way (a flag ra-jit does not know, a probe that links or names a library, a feature
-//! ra-jit does not know the toolchain has) fails with an error that names the command, and
-//! the script sees rustc fail.
+//! ra-jit as the `RUSTC` a build script runs (docs/no-rustc.md, step I): questions (`-vV`,
+//! `--print ...`) are answered from what ra-jit knows of the toolchain ([`crate::answers`]),
+//! and a probe, a crate on standard input or in a file that the script has "rustc" check
+//! (`autocfg`, `anyhow`, `thiserror`, `rustix`), is given ra-jit's verdict on it, the one
+//! `cargo blaze check` gives ([`crate::check::once`]): it compiles, and the files asked for
+//! are written empty, or it does not, and the errors are said and the run fails, as rustc's
+//! would.
+//!
+//! When a script invokes `RUSTC` for an actual compilation rather than a probe (for example
+//! `--crate-type staticlib`, `--crate-type bin`, `--emit=obj`, or any invocation without
+//! `--emit` that produces compiled artifacts), ra-jit delegates to the toolchain's rustc in
+//! [`TOOLCHAIN`] inside the build script's environment and sandbox.
 //!
 //! A script is given this as `RUSTC` by [`crate::cargo::script_sandbox`], which links ra-jit
 //! as `rustc` in the run's directory, with the toolchain's rustc in [`TOOLCHAIN`] and no
 //! wrappers: ra-jit runs as this whenever it is started under the name `rustc`.
-//!
-//! What the files written are: the metadata and the IR of a probe are only seen to be there
-//! (`autocfg` removes the `.ll` it asked for, `anyhow` the whole directory, `rustix` never
-//! reads its file), so they are empty, and the dep-info names the probe's source.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -65,23 +63,40 @@ fn run(args: &[OsString]) -> anyhow::Result<i32> {
         std::env::set_var("BLAZE_ANSWERS", "own");
         std::env::set_var("RUSTC", &rustc);
     }
-    let mut stdin = Vec::new();
-    if args.iter().any(|it| it == "-") {
-        std::io::stdin().read_to_end(&mut stdin).context("reading standard input")?;
-    }
     if crate::answers::is_question(args) {
+        let mut stdin = Vec::new();
+        if args.iter().any(|it| it == "-") {
+            std::io::stdin().read_to_end(&mut stdin).context("reading standard input")?;
+        }
         let answer = crate::answers::own_answer_of(&rustc, args, &stdin)
             .context("blaze has no answer of its own to this question")?;
         std::io::stdout().write_all(&answer)?;
         return Ok(0);
     }
-    let args: Vec<&str> = args
-        .iter()
-        .map(|it| it.to_str())
-        .collect::<Option<_>>()
-        .context("an argument that is not text")?;
-    let probe = Probe::of(&args)?;
-    probe.answer(&rustc, &stdin)
+    let text_args: Option<Vec<&str>> = args.iter().map(|it| it.to_str()).collect();
+    if let Some(text_args) = text_args.as_deref()
+        && is_probe(text_args)
+    {
+        let mut stdin = Vec::new();
+        if text_args.contains(&"-") {
+            std::io::stdin().read_to_end(&mut stdin).context("reading standard input")?;
+        }
+        let probe = Probe::of(text_args)?;
+        return probe.answer(&rustc, &stdin);
+    }
+    run_rustc(&rustc, args)
+}
+
+/// Runs the toolchain's `rustc` with `args` when a build script invokes `$RUSTC` to compile an
+/// artifact rather than check a probe.
+fn run_rustc(rustc: &OsStr, args: &[OsString]) -> anyhow::Result<i32> {
+    let status = std::process::Command::new(rustc)
+        .args(args)
+        .env_remove("BLAZE_ANSWERS")
+        .env_remove(TOOLCHAIN)
+        .status()
+        .with_context(|| format!("running `{}`", Path::new(rustc).display()))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 /// What a script asked rustc to check: one crate, by itself.
@@ -107,20 +122,96 @@ const EMITTED: [&str; 3] = ["metadata", "dep-info", "llvm-ir"];
 const IGNORED_VALUED: [&str; 8] =
     ["-L", "--cap-lints", "-A", "-W", "--allow", "--warn", "--error-format", "--color"];
 
+/// Splits a `rustc` flag from an attached value (`--flag=value`, `-Copt`, etc.).
+fn split_flag(word: &str) -> (&str, Option<&str>) {
+    match word.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+        _ => match word.as_bytes() {
+            [b'-', b'C' | b'Z' | b'L' | b'l' | b'A' | b'W' | b'D' | b'F', _, ..] => {
+                (&word[..2], Some(&word[2..]))
+            }
+            _ => (word, None),
+        },
+    }
+}
+
+/// Flags that take a following argument when not written with `=` or attached.
+fn is_valued_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-o" | "-C"
+            | "-Z"
+            | "-L"
+            | "-l"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--crate-name"
+            | "--crate-type"
+            | "--edition"
+            | "--out-dir"
+            | "--emit"
+            | "--cfg"
+            | "--check-cfg"
+            | "--target"
+            | "--codegen"
+            | "--extern"
+            | "--sysroot"
+            | "--remap-path-prefix"
+            | "--env-set"
+            | "--explain"
+            | "--json"
+            | "--diagnostic-width"
+    ) || IGNORED_VALUED.contains(&flag)
+}
+
+/// Whether `args` is a check-only probe (`--emit` limited to `metadata`/`dep-info`/`llvm-ir`
+/// and `--crate-type` limited to `lib`/`rlib`), rather than a compilation that produces an
+/// artifact (`staticlib`, `cdylib`, `bin`, `--emit=obj`, `--emit=link`, no `--emit`, `@args`).
+fn is_probe(args: &[&str]) -> bool {
+    if args.iter().any(|it| it.starts_with('@')) {
+        return false;
+    }
+    let mut saw_emit = false;
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        let (flag, joined) = split_flag(word);
+        let mut value = || joined.or_else(|| words.next());
+        match flag {
+            "--emit" => {
+                let Some(kinds) = value() else { return false };
+                for kind in kinds.split(',') {
+                    let kind = kind.split_once('=').map_or(kind, |(k, _)| k);
+                    if !EMITTED.contains(&kind) {
+                        return false;
+                    }
+                    saw_emit = true;
+                }
+            }
+            "--crate-type" => {
+                let Some(kinds) = value() else { return false };
+                for kind in kinds.split(',') {
+                    if !matches!(kind, "lib" | "rlib") {
+                        return false;
+                    }
+                }
+            }
+            _ if joined.is_none() && is_valued_flag(flag) => {
+                _ = words.next();
+            }
+            _ => {}
+        }
+    }
+    saw_emit
+}
+
 impl<'a> Probe<'a> {
     fn of(args: &[&'a str]) -> anyhow::Result<Probe<'a>> {
         let mut probe = Probe::default();
         let mut words = args.iter().copied();
         while let Some(word) = words.next() {
-            let (flag, joined) = match word.split_once('=') {
-                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-                _ => match word.as_bytes() {
-                    [b'-', b'C' | b'Z' | b'L' | b'A' | b'W' | b'D' | b'F', _, ..] => {
-                        (&word[..2], Some(&word[2..]))
-                    }
-                    _ => (word, None),
-                },
-            };
+            let (flag, joined) = split_flag(word);
             let mut value = || {
                 joined.or_else(|| words.next()).with_context(|| format!("`{flag}` has no value"))
             };
@@ -393,5 +484,105 @@ mod tests {
         assert_eq!(features(text, "2018"), ["error_generic_member_access", "a", "b"]);
         assert!(known_feature("error_generic_member_access"));
         assert!(!known_feature("no_such_feature_at_all"));
+    }
+
+    #[test]
+    fn probes_are_distinguished_from_artifact_compilations() {
+        assert!(is_probe(&["--crate-type=lib", "--emit=dep-info,metadata", "src/nightly.rs"]));
+        assert!(is_probe(&["--crate-type", "rlib", "--emit", "llvm-ir", "-"]));
+        assert!(is_probe(&["-Dwarnings", "--emit=metadata", "-"]));
+        assert!(!is_probe(&[
+            "--edition",
+            "2021",
+            "--crate-type",
+            "staticlib",
+            "--crate-name",
+            "runtime",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "panic=abort",
+            "-o",
+            "/out/libruntime.a",
+            "src/runtime.rs",
+        ]));
+        assert!(!is_probe(&["--crate-type=lib", "--emit=obj", "-o", "/out/foo.o", "src/foo.rs"]));
+        assert!(!is_probe(&["--crate-type=lib", "--emit=dep-info,obj", "src/foo.rs"]));
+        assert!(!is_probe(&["--crate-type=cdylib", "--emit=metadata", "src/foo.rs"]));
+        assert!(!is_probe(&["--crate-type=bin", "--emit=metadata", "-"]));
+        assert!(!is_probe(&["--emit=link", "-o", "/out/app", "src/main.rs"]));
+        assert!(!is_probe(&["-o", "/out/app", "src/main.rs"]));
+        assert!(!is_probe(&["@args.txt"]));
+        // A value following `-o` or `--crate-name` is not read as a flag.
+        assert!(!is_probe(&["-o", "--emit=metadata", "src/main.rs"]));
+    }
+
+    #[test]
+    fn non_probe_compilations_produce_staticlib_and_obj() {
+        let Some(rustc) = crate::answers::toolchain_rustc_of(OsStr::new("rustc")) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ra-jit-as-rustc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("rt.rs");
+        std::fs::write(
+            &src,
+            "#![no_std]\n\
+             #[panic_handler]\n\
+             fn panic(_: &core::panic::PanicInfo<'_>) -> ! { loop {} }\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn rt_add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+
+        let archive = dir.join("libruntime.a");
+        let args: Vec<OsString> = [
+            "--edition",
+            "2021",
+            "--crate-type",
+            "staticlib",
+            "--crate-name",
+            "runtime",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "panic=abort",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "relocation-model=pic",
+            "-o",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .chain([archive.as_os_str().to_owned(), src.as_os_str().to_owned()])
+        .collect();
+        assert_eq!(run_rustc(rustc.as_os_str(), &args).unwrap(), 0);
+        let archive_bytes = std::fs::read(&archive).unwrap();
+        assert!(archive_bytes.starts_with(b"!<arch>\n"), "not an archive: {}", archive.display());
+
+        let obj = dir.join("rt.o");
+        let obj_args: Vec<OsString> = [
+            "--edition",
+            "2021",
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "rt",
+            "--emit=obj",
+            "-C",
+            "opt-level=2",
+            "-o",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .chain([obj.as_os_str().to_owned(), src.as_os_str().to_owned()])
+        .collect();
+        assert_eq!(run_rustc(rustc.as_os_str(), &obj_args).unwrap(), 0);
+        let obj_bytes = std::fs::read(&obj).unwrap();
+        assert!(!obj_bytes.is_empty(), "empty object file: {}", obj.display());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

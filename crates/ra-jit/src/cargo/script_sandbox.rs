@@ -155,6 +155,10 @@ fn with_own_rustc(
     let Some(rustc) = env.iter().find(|it| it.0 == "RUSTC").map(|it| it.1.clone()) else {
         return Ok(env.to_vec());
     };
+    let get = |name: &str| env.iter().find(|it| it.0 == name).map(|it| OsString::from(&it.1));
+    let rustc = crate::answers::toolchain_rustc(std::ffi::OsStr::new(&rustc), &get)
+        .and_then(|it| it.into_os_string().into_string().ok())
+        .unwrap_or(rustc);
     let dir = scratch.join(OWN_RUSTC);
     std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
     let link = dir.join(format!("{}{}", crate::as_rustc::NAME, std::env::consts::EXE_SUFFIX));
@@ -273,9 +277,14 @@ pub(crate) fn plan(script: &Script<'_>) -> anyhow::Result<Plan> {
     // The programs cargo names, and the directories of `PATH`, where a sandbox has empty
     // directories: `RUSTC` is ra-jit's own, which may be built below `/dev/shm`.
     let var = |name: &str| env.iter().find(|it| it.0 == name).map(|it| it.1.as_str());
-    let programs = ["RUSTC", "RUSTDOC", "CARGO"];
+    let programs = ["RUSTC", "RUSTDOC", "CARGO", crate::as_rustc::TOOLCHAIN];
     let programs = programs.into_iter().filter_map(var).filter(|it| !it.is_empty());
-    let programs = programs.filter_map(|it| Path::new(it).parent().map(Path::to_owned));
+    let sysroot = var(crate::as_rustc::TOOLCHAIN)
+        .and_then(|it| Path::new(it).parent()?.parent())
+        .filter(|it| it.join("lib/rustlib").is_dir())
+        .map(Path::to_owned);
+    let programs =
+        programs.filter_map(|it| Path::new(it).parent().map(Path::to_owned)).chain(sysroot);
     let exe = std::env::current_exe().context("finding blaze itself")?;
     let programs = programs.chain(exe.parent().map(Path::to_owned));
     let path = script.var("PATH").unwrap_or_default().split(':').map(PathBuf::from);

@@ -254,6 +254,7 @@ def fixtures(only_statics=False):
     ws = statics(root, env, check)
     if not only_statics:
         whole(root, env, check)
+        script_rustc(root, env, check)
     subprocess.run(["cargo", "ra-jit", "stop"], cwd=ws, env=env, capture_output=True, timeout=120)
     if wrong:
         sys.exit(f"coldbuild.py: {len(wrong)} wrong; under {root}")
@@ -308,6 +309,83 @@ def whole(root, env, check):
         check("  ... and says which and why", "could not compile" in said and "halved" in said and "yeet" in said, said)
         check("  ... with no executable and no build of cargo's",
               not os.path.exists(os.path.join(bad, "target", "debug", package)) and not cargo_built(os.path.join(bad, "target")))
+
+
+SCRIPT_RUSTC = {
+    "Cargo.toml": '[package]\nname = "kscriptrustc"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n',
+    "build.rs": """use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/rt.rs");
+    let rustc = env::var("RUSTC").expect("RUSTC");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let lib_path = out_dir.join("librt.a");
+    let mut cmd = Command::new(&rustc);
+    cmd.args([
+        "--edition", "2021",
+        "--crate-type", "staticlib",
+        "--crate-name", "rt",
+        "-C", "opt-level=2",
+        "-C", "panic=abort",
+        "-C", "codegen-units=1",
+        "-C", "relocation-model=pic",
+    ]);
+    if let Ok(target) = env::var("TARGET") {
+        cmd.arg("--target").arg(target);
+    }
+    let out = cmd.arg("-o").arg(&lib_path).arg("src/rt.rs").output().expect("run rustc staticlib");
+    assert!(out.status.success(), "staticlib failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let obj_path = out_dir.join("rt.o");
+    let mut obj_cmd = Command::new(&rustc);
+    obj_cmd.args([
+        "--edition", "2021",
+        "--crate-type", "lib",
+        "--crate-name", "rt_obj",
+        "--emit=obj",
+        "-C", "opt-level=2",
+    ]);
+    if let Ok(target) = env::var("TARGET") {
+        obj_cmd.arg("--target").arg(target);
+    }
+    let obj_out = obj_cmd.arg("-o").arg(&obj_path).arg("src/rt.rs").output().expect("run rustc obj");
+    assert!(obj_out.status.success(), "obj failed: {}", String::from_utf8_lossy(&obj_out.stderr));
+}
+""",
+    "src/rt.rs": """#![no_std]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {}
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+""",
+    "src/main.rs": """const RT_A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/librt.a"));
+const RT_O: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt.o"));
+
+fn main() {
+    println!("a={} o={}", RT_A.starts_with(b"!<arch>\\n"), !RT_O.is_empty());
+}
+""",
+}
+
+
+def script_rustc(root, env, check):
+    """A build script compiling a `#![no_std]` staticlib and object with `$RUSTC` and embedding them."""
+    ws = os.path.join(root, "script-rustc")
+    write(ws, SCRIPT_RUSTC)
+    ran, _ = blaze(ws, env, "run", "-q")
+    said = ran.stdout + ran.stderr
+    check("`cargo blaze run` with build.rs `$RUSTC` staticlib+obj runs", (ran.returncode, ran.stdout) == (0, "a=true o=true\n"),
+          f"blaze's: exit {ran.returncode} {ran.stdout!r}\n{ran.stderr}")
+    check("  ... no build is cargo's", "building with cargo" not in said and not cargo_built(os.path.join(ws, "target")), said)
+    reference, _ = cargo(ws, env, os.path.join(root, "script-rustc-ref"), "run", "-q")
+    check("  ... and cargo's build prints the same", (reference.returncode, reference.stdout) == (0, "a=true o=true\n"),
+          f"cargo's: exit {reference.returncode} {reference.stdout!r}\n{reference.stderr}")
 
 
 # The edits of bench.py's projects a whole build is measured on, after its cold build: the
